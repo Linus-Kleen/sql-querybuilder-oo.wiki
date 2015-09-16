@@ -1,0 +1,584 @@
+=pod
+
+=for stopwords SQL PHP Schieche OO schieche namespace Booleans boolean un unary falsy ad-hoc sqlQuery DBI prolog timestamp ARRAYREFs MySQL's HASHREFs
+
+=head1 NAME
+
+SQL::QueryBuilder::OO - Object oriented SQL query builder
+
+=head1 SYNOPSIS
+
+  use SQL::QueryBuilder::OO;
+
+  # Uses an existing DBI database handle
+  sqlQuery::setup(-dbh => $dbh);
+
+  # Database handle is created when necessary via a sub-routine
+  sqlQuery::setup(-connect => sub {
+      DBI->connect(...);
+  });
+
+  # Full syntax
+  $sql = sqlQueryBase::select(qw(id title description), {name => 'author'})
+      ->from('article')
+      ->innerJoin('users', 'userId')
+      ->leftJoin({'comments' => 'c'}, sqlCondition::EQ('userId', 'c.from'))
+      ->where(sqlCondition::AND(
+              sqlCondition::EQ('category')->bind($cat),
+              sqlCondition::NE('hidden')->bind(1)))
+      ->limit(10,20)
+      ->groupBy('title')
+      ->orderBy({'timestamp' => 'DESC'});
+
+  $sth = sqlQuery::q($sql)->execute();
+  $row = $sth->fetchAssoc();
+  $sth->freeResource();
+
+  # Overloaded operators
+
+  $cond = sqlCondition::EQ('a', 'b') & !sqlCondition::IN('c')->bind([1,2,3]);
+  print "$cond";
+  # -> (`a` = `b` AND NOT(`c` IN(1,2,3)))
+
+=head1 DESCRIPTION
+
+This module provides for an object oriented way to create complex SQL queries
+while maintaining code readability. It supports conditions construction and
+bound query parameters. While the module is named C<SQL::QueryBuilder::OO>, this
+name is actually not used when constructing queries. The two main packages to
+build queries are C<sqlQueryBase> and C<sqlCondition>. The package to execute
+them is C<sqlQuery>.
+
+The project is actually a port of PHP classes to construct queries used in one
+of my proprietary projects (which may explain the excessive use of the scope
+resolution operator (C<::>) in the module's syntax).
+
+=head2 Setting the module up
+
+Module set-up is I<not> optional; you may not be executing any queries, yet, an
+existing (or ad-hoc created) database handle is required for purposes of safely
+quoting interpolated values.
+
+If at any point you're getting an "sqlQuery is not setup, yet." error, you
+forgot to use any one of the following statements.
+
+=head3 Using an existing database handle
+
+To use an existing DBI database handle, put this in your program's prolog:
+
+  sqlQuery::setup(-dbh => $dbh);
+
+=head3 Creating a database handle when needed
+
+To create a new database handle when it's needed (ad-hoc), supply a subroutine
+that will be called I<once>:
+
+  sqlQuery::setup(-connect => sub {
+      DBI->connect(...);
+  });
+
+=head2 Building queries
+
+The package to provide builder interfaces is called C<sqlQueryBase> and has
+these methods:
+
+=head3 SELECT queries
+
+=over 4
+
+=item select(I<COLUMNS...>[, I<OPTIONS>])
+
+Creates a SELECT query object. Columns to select default to C<*> if none are
+given. They are otherwise to be specified as a list of expressions that can be
+literal column names or HASH references with column aliases.
+
+Column names are quoted where appropriate:
+
+  # Build SELECT * query
+  $all = sqlQueryBase::select();
+
+  # Build SELECT ... query
+  $sql = sqlQueryBase::select(
+       # literal column names
+          qw(id title),
+       # column alias
+          {'u.username' => 'author', timestamp => 'authored'},
+       # SELECT specific options
+          [qw(SQL_CACHE SQL_CALC_FOUND_ROWS)]);
+
+The references returned from the above statements are blessed into an internal
+package. Those internal packages will not be documented here, since they may be
+subject to change. Their methods, however, are those of a valid SQL SELECT
+statement. When constructing queries you'll B<have to maintain the order> of
+SQL syntax. This means, that the following will be treated as an error
+I<by Perl itself>:
+
+  $sql = sqlQueryBase::select()
+          ->from('table')
+          ->limit(10)
+          ->where(...);
+
+  Can't locate object method "where" via package "sqlSelectAssemble" at ...
+
+The correct order would have been:
+
+  $sql = sqlQueryBase::select()
+          ->from('table')
+          ->where(...)
+          ->limit(10);
+
+The following methods are available to construct the query further:
+
+=item from(I<TABLES...>)
+
+This obviously represents the "FROM" part of a select query. It accepts a list
+of string literals as table names or table aliases:
+
+  $sql = sqlQueryBase::select()->from('posts', {'user' => 'u'});
+
+=item leftJoin(I<TABLE>, I<CONDITION>)
+
+=item innerJoin(I<TABLE>, I<CONDITION>)
+
+=item rightJoin(I<TABLE>, I<CONDITION>)
+
+These methods extend the "FROM" fragment with a left, inner or right table join.
+The table name can either be a string literal or a HASH reference for aliasing
+table names.
+
+The condition should either be an C<sqlCondition> object (see L</"Creating conditions">):
+
+  # SELECT * FROM `table_a` LEFT JOIN `table_b` ON(`column_a` = `column_b`)
+  $sql = sqlQueryBase::select()
+          ->from('table_a')
+          ->leftJoin('table_b', sqlCondition::EQ('column_a', 'column_b'));
+
+...or a string literal of a common column name for the USING clause:
+
+  # SELECT * FROM `table_a` LEFT JOIN `table_b` USING(`id`)
+  $sql = sqlQueryBase::select()
+          ->from('table_a')
+          ->leftJoin('table_b', 'id');
+
+=item where(I<CONDITION>)
+
+This represents the "WHERE" part of a SELECT query. It will accept B<one> object
+of the C<sqlCondition> package (see L</"Creating conditions">).
+
+=item groupBy(I<COLUMNS...>)
+
+This represents the "GROUP BY" statement of a SELECT query.
+
+=item having(I<CONDITION>)
+
+This represents the "HAVING" part of a SELECT query. It will accept B<one> object
+of the C<sqlCondition> package (see L</"Creating conditions">).
+
+=item orderBy(I<COLUMNS...>)
+
+This represents the "ORDER BY" statement of a SELECT query. Columns are expected
+to be string literals or HASH references (B<one> member only) with ordering
+directions:
+
+  $sql = sqlQueryBase::select()
+          ->from('table')
+          ->orderBy('id', {timestamp => 'DESC'}, 'title');
+
+=item limit(I<COUNT>[, I<OFFSET>])
+
+This represents the "LIMIT" fragment of a SELECT query. It deviates from the
+standard SQL expression, as the limit count B<is always> the first argument to
+this method, regardless of a given offset. The first or both parameters may be
+C<undef> to skip the LIMIT clause.
+
+=back
+
+=head3 Creating conditions
+
+Conditions can be used as a parameter for C<leftJoin>, C<having>, C<innerJoin>,
+C<rightJoin> or C<where>. They are constructed with the C<sqlCondition> package,
+whose methods are not exported due to their generic names. Instead, the
+"namespace" has to be mentioned for each conditional:
+
+  $cond = sqlCondition::AND(
+          sqlCondition::EQ('id')->bind(1337),
+          sqlCondition::BETWEEN('stamp', "2013-01-06", "2014-03-31"));
+
+Those are all operators:
+
+=head4 Booleans
+
+To logically connect conditions, the following to methods are available:
+
+=over 4
+
+=item AND(I<CONDITIONS...>)
+
+Connect one or more conditions with a boolean AND.
+
+=item OR(I<CONDITIONS...>)
+
+Connect one or more conditions with a boolean OR.
+
+=item NOT(I<CONDITION>)
+
+Negate a condition with an unary NOT.
+
+=back
+
+=head4 Relational operators
+
+All relational operators expect a mandatory column name as their first argument
+and a second optional ride-hand-side column name.
+
+If the optional second parameter is left out, the conditional can be bound (see
+L</"Binding parameters">).
+
+=over 4
+
+=item EQ(I<COLUMN>[, I<RHS-COLUMN>])
+
+B<Eq>ual to operator (C<=>).
+
+=item NE(I<COLUMN>[, I<RHS-COLUMN>])
+
+B<N>ot B<e>qual to operator (C<!=>).
+
+=item LT(I<COLUMN>[, I<RHS-COLUMN>])
+
+B<L>ess B<t>han operator (C<E<lt>>).
+
+=item GT(I<COLUMN>[, I<RHS-COLUMN>])
+
+B<G>reater B<t>han operator (C<E<gt>>).
+
+=item LTE(I<COLUMN>[, I<RHS-COLUMN>])
+
+B<L>ess B<t>han or B<e>qual to operator (C<E<lt>=>).
+
+=item GTE(I<COLUMN>[, I<RHS-COLUMN>])
+
+B<G>reater B<t>han or B<e>qual to operator (C<E<gt>=>).
+
+=back
+
+=head4 SQL specific operators
+
+=over 4
+
+=item BETWEEN(I<COLUMN>, I<START>, I<END>)
+
+Creates an "x BETWEEN start AND end" conditional.
+
+=item IN(I<COLUMN>)
+
+Creates an "x IN(...)" conditional.
+
+B<Note> that, if bound, this method B<will> croak if it encounters an empty
+list. I<This behavior is subject to change in future versions: the statement
+will be reduced to a "falsy" statement and a warning will be issued.>
+
+=item ISNULL(I<COLUMN>)
+
+Creates an "x IS NULL" conditional.
+
+=item ISNOTNULL(I<COLUMN>)
+
+Creates an "x IS NOT NULL" conditional.
+
+=item LIKE(I<COLUMN>, I<PATTERN>)
+
+Creates an "x LIKE pattern" conditional.
+
+B<Note> that the pattern is passed unmodified. Beware of the LIKE pitfalls
+concerning the characters C<%> and C<_>.
+
+=item NOTIN(I<COLUMN>)
+
+Creates an "x NOT IN(...)" conditional.
+
+Convenience for C<sqlCondition::NOT(sqlCondition::IN('x')->bind([1,2,3]))>.
+Please refer to C<IN> for caveats.
+
+=back
+
+=head3 Binding parameters
+
+An SQL conditional can be bound against a parameter via its C<bind()> method:
+
+  $cond = sqlCondition::AND(
+          sqlCondition::EQ('id')->bind(1337),
+          sqlCondition::NOT(
+             sqlCondition::IN('category')->bind([1,2,3,4])));
+
+  print $cond;                        # "`id` = ? AND NOT(`category` IN(?))"
+  @args = $cond->gatherBoundArgs();   # (sqlValueInt(1337),sqlValueList([1,2,3,4]))
+
+A special case are conditionals bound against C<undef> (which is the equivalent
+to SQL C<NULL>):
+
+  $cat = undef;
+  $cond = sqlCondition::OR(
+          sqlCondition::EQ('author')->bind(undef),
+          sqlCondition::NE('category')->bind($cat));
+
+  print $cond;                        # `author` IS NULL OR `category` IS NOT NULL
+  @args = $cond->gatherBoundArgs();   # ()
+
+Since C<`author` = NULL> would never be "true", the condition is replaced with
+the correct C<`author` IS NULL> statement. (Note that the first conditional
+could actually be written C<sqlCondition::ISNULL('author')>. The substitution is
+thus useful when binding against variables of unknown content).
+
+=head4 Parameter conversion
+
+Bound parameters are internally converted to a sub-class of C<sqlParameter>.
+Since most scalar values are already converted automatically, a user might never
+need to employ any of those packages listed below. If more complex queries are
+desired, however, they just I<have> to be used.
+
+=over
+
+=item C<sqlValueDate>
+
+=item C<sqlValueDateTime>
+
+To bind a value and use its date or date/time representation, use:
+
+  $cond->bind(new sqlValueDate()); # use current time, return YYYY-MM-DD
+  $cond->bind(new sqlValueDateTime()); # use current time, return YYYY-MM-DD HH:MM:SS
+
+  $tm = mktime(...);
+  $cond->bind(new sqlValueDate($tm)); # use UNIX timestamp; return YYYY-MM-DD
+  $cond->bind(new sqlValueDateTime($tm)); # use UNIX timestamp; return YYYY-MM-DD HH:MM:SS
+
+  $str = "Wed, 6 Jan 82 02:20:00 +0100";
+  $cond->bind(new sqlValueDate($str)); # use textual representation; return YYYY-MM-DD
+  $cond->bind(new sqlValueDateTime($str)); # use textual representation; return YYYY-MM-DD HH:MM:SS
+
+The latter variants using textual representation use L<Date::Parse> to convert a
+string into a UNIX timestamp. Refer to L<Date::Parse> to learn about supported
+formats.
+
+=item C<sqlValueFloat>
+
+To bind a value as a floating point number (with optional precision), use:
+
+  $cond->bind(new sqlValueFloat($number, 4)); # Precision of four; eight is the default
+
+B<Scalars I<looking like> floating point numbers are I<automatically> converted
+to this package when using C<bind()>.>
+
+=item C<sqlValueInt>
+
+To bind a value as an integer, use:
+
+  $cond->bind(new sqlValueInt($number));
+
+B<Scalars I<looking like> (un)signed integers are I<automatically> converted to
+this package when using C<bind()>.>
+
+=item C<sqlValueList>
+
+To create a safe list of values, use:
+
+  sqlCondition::IN('column')->bind(new sqlValueList([1,2,3,4]));
+
+B<Scalars that are ARRAYREFs are I<automatically> converted to this package when
+using C<bind()>.> All elements of the list are subject to conversion as well.
+
+=item C<sqlValueLiteral>
+
+To include a complex statement as-is, use:
+
+  sqlCondition::EQ('a')->bind(new sqlValueLiteral('IF(`b` = `c`, 0, 1)'));
+  # -> `a` = IF(`b` = `c`, 0, 1)
+
+I<Please> do not abuse this to interpolate values into the query: this would
+pose a security risk since these values aren't subject to "escaping".
+
+=item C<sqlValueNull>
+
+To represent MySQL's C<NULL>, use:
+
+  $cond->bind(new sqlValueNull());
+
+B<Scalars evaluating to C<undef> are I<automatically> converted to this package
+when using C<bind()>.>
+
+=item C<sqlValueString>
+
+To bind a value as a string, use:
+
+  $cond->bind(new sqlValueString($value));
+
+B<All scalars that aren't C<undef>, integers, or floats are converted to this
+package when using C<bind()>.> The value is properly escaped before query
+interpolation.
+
+=back
+
+=head4 Named or index-based parameters
+
+The module supports both named or index-based parameters; just not both in a
+mix:
+
+  # Index-based parameters
+  $query = sqlQueryBase::select()
+      ->from('table')
+      ->where(sqlCondition::EQ('id')->bind(1337));
+  print "$query"; # -> SELECT * FROM `table` WHERE `id` = ?
+
+  # Named parameters
+  $query = sqlQueryBase::select()
+      ->from('table')
+      ->where(sqlCondition::EQ('id', ':value'));
+  print "$query"; # -> SELECT * FROM `table` WHERE `id` = :value
+
+Index-based parameters can be bound to the corresponding C<sqlCondition> when
+it's created and are later interpolated. Name based parameters make for cleaner
+query creation statements but require an additional step prior to executing the
+query:
+
+  $query = sqlQueryBase::select()
+      ->from('table')
+      ->where(sqlCondition::EQ('id', ':value'));
+  $res = sqlQuery->new($query)
+      ->setParameters({value => 1337}) # assign name-value pairs here
+      ->execute();
+
+=head3 Conditions with overloaded operators
+
+To regain a little readability, the I<binary> operators C<&> and C<|> and the
+unary C<!> have been overloaded to substitute for C<sqlCondition::AND>,
+C<sqlCondition::OR> and C<sqlCondition::NOT> respectively.
+
+This:
+
+  $cond = sqlCondition::AND(
+          sqlCondition::EQ('a', 'b'),
+          sqlCondition::OR(
+              sqlCondition::NOT(sqlCondition::LIKE('d', "%PATTERN%")),
+              sqlCondition::C('UNIX_TIMESTAMP(`column`) >= DATE_SUB(NOW(), INTERVAL 7 DAY)')));
+
+is the same as this:
+
+  $cond = sqlCondition::EQ('a', 'b')
+        & (!sqlCondition::LIKE('d', "%PATTERN%")
+        | 'UNIX_TIMESTAMP(`column`) >= DATE_SUB(NOW(), INTERVAL 7 DAY)');
+
+=head2 Executing queries
+
+The package to execute queries with is C<sqlQuery>. Depending on its usage, it
+returns an C<sqlQueryResult> package instance:
+
+  $query = sqlQuery->new($sql);
+  $result = $query->execute();
+  $row = $result->fetchAssoc();
+  $result->freeResource();
+
+=head3 Fetching results
+
+A query result of the C<sqlQueryResult> package has these methods:
+
+=over
+
+=item C<fetchAll()>
+
+Fetch all rows, return a list of HASHREFs.
+
+=item C<fetchArray()>
+
+Fetch one row, return the values as a list.
+
+=item C<fetchAssoc()>
+
+Fetch one row, return it as a C<HASHREF>.
+
+=item C<fetchColumn($name)>
+
+Fetch one row, return its named column C<$name> or index-based column (from
+zero).
+
+=item C<fetchRow()> I<(alias)>
+
+Fetch one row, return it as a C<HASHREF>.
+
+=back
+
+=head3 Other methods
+
+The following are other methods of C<sqlQueryResult> unrelated to fetching data:
+
+=over
+
+=item C<freeResource()>
+
+Finishes an executed statement, freeing its resources.
+
+=item C<getNumRows()>
+
+=item C<numRows()>
+
+Return number of rows in a C<SELECT> query.
+
+=back
+
+=head1 EXAMPLES
+
+=head2 Execute a single statement
+
+=head3 Index-based parameters
+
+  sqlQuery::exec('UPDATE `foo` SET `bar` = ?', 'splort'); # returns number of affected rows
+
+=head3 Named parameters
+
+  sqlQuery::exec('UPDATE `foo` SET `bar` = :bar', {
+      bar => 'splort'
+  }); # returns number of affected rows
+
+=head1 TODO
+
+=over
+
+=item *
+
+Implement support for UPDATE, INSERT, REPLACE and DELETE statements.
+
+=item *
+
+Implement support for UNION.
+
+=back
+
+=head1 DEPENDENCIES
+
+=over
+
+=item *
+
+L<Params::Validate>
+
+= item *
+
+L<Date::Parse>
+
+=back
+
+=head1 AUTHOR
+
+Oliver Schieche E<lt>schiecheo@cpan.orgE<gt>
+
+http://perfect-co.de/
+
+$Id$
+
+=head1 LICENSE AND COPYRIGHT
+
+Copyright (C) 2013-2015 Oliver Schieche.
+
+This software is a free library. You can modify and/or distribute it under the
+same terms as Perl itself.
+
+=cut
